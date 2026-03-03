@@ -2,8 +2,19 @@
 
 ## 概要
 
-tmuxペインにCodexの実行をリアルタイム表示しながら、AIエージェントがCodexへプロンプトを送信して結果を受け取る。
+tmuxが使える環境ではペイン分割してCodexの実行をリアルタイム表示しながら結果を受け取る。
+tmuxが使えない環境（Windows ネイティブ）では直接実行してキャプチャするフォールバックに切り替える。
 `--save` オプション付きで結果をファイル保存も可能（デフォルト: オフ）。
+
+## 対応環境
+
+| 環境 | 動作モード |
+|------|-----------|
+| macOS / Linux | tmux ペイン分割（リアルタイム表示） |
+| WSL (Windows) | tmux ペイン分割（リアルタイム表示） |
+| Windows ネイティブ | 直接実行＋キャプチャ（ビジュアルなし） |
+
+Windows ユーザーには WSL の利用を推奨。
 
 ## 使い方
 
@@ -14,7 +25,6 @@ tmuxペインにCodexの実行をリアルタイム表示しながら、AIエー
 例:
 - `/ask-codex 未コミットの変更をレビューして`
 - `/ask-codex セキュリティの観点で確認して --save`
-- `/ask-codex こんにちは`
 
 ## 手順
 
@@ -32,12 +42,20 @@ else
 fi
 ```
 
-### 2. 実行コマンドの組み立て
-
-用途に応じてコマンドを選択：
+### 2. 環境判定
 
 ```bash
-# 汎用プロンプト（挨拶・質問・タスク指示など）
+if [ -n "$TMUX" ] && command -v tmux >/dev/null 2>&1; then
+  USE_TMUX=true
+else
+  USE_TMUX=false
+fi
+```
+
+### 3. 実行コマンドの組み立て
+
+```bash
+# 汎用プロンプト
 BASE_CMD="codex exec '$PROMPT'"
 
 # コードレビュー（未コミット変更）
@@ -46,8 +64,6 @@ BASE_CMD="codex review --uncommitted '$PROMPT'"
 # コードレビュー（ブランチ差分）
 BASE_CMD="codex review --base main '$PROMPT'"
 ```
-
-`--save` が有効な場合：
 
 ```bash
 SAVE_FILE="codex-output-$(date +%Y%m%d-%H%M%S).txt"
@@ -59,11 +75,10 @@ else
 fi
 ```
 
-### 3. tmuxペインで実行
-
-日本語や特殊文字のクォーティング問題を避けるため、一時スクリプトに書き出して実行：
+### 4a. tmuxあり（macOS・Linux・WSL）
 
 ```bash
+# 一時スクリプトに書き出してクォート問題を回避
 SCRIPT=$(mktemp /tmp/codex-run.XXXXXX.sh)
 cat > "$SCRIPT" << SCRIPT_EOF
 #!/bin/zsh
@@ -72,52 +87,39 @@ exec \$SHELL
 SCRIPT_EOF
 chmod +x "$SCRIPT"
 
-# 右側にペインを分割してCodexを実行
-# exec $SHELL でコマンド終了後もペインを維持する
 CODEX_PANE=$(tmux split-window -h -P -F '#{pane_id}' "zsh $SCRIPT")
-```
 
-### 4. 完了待機
-
-```bash
+# 完了マーカーが現れるまでポーリング
 while true; do
   OUTPUT=$(tmux capture-pane -t "$CODEX_PANE" -p -S -500)
-  if echo "$OUTPUT" | grep -q '__CODEX_DONE__'; then
-    break
-  fi
+  if echo "$OUTPUT" | grep -q '__CODEX_DONE__'; then break; fi
   sleep 1
 done
+
+RESULT=$(tmux capture-pane -t "$CODEX_PANE" -p -S -500)
 ```
 
-### 5. 結果の取得
+### 4b. tmuxなし（Windows ネイティブ）
 
 ```bash
-RESULT=$(tmux capture-pane -t "$CODEX_PANE" -p -S -500)
-echo "$RESULT"
+TMPFILE=$(mktemp 2>/dev/null || echo "$TEMP/codex-output-$$.txt")
+
+eval "$BASE_CMD" 2>&1 | tee "$TMPFILE"
+RESULT=$(cat "$TMPFILE")
+
+if [ "$SAVE_OUTPUT" = "false" ]; then
+  rm -f "$TMPFILE"
+fi
 ```
 
-### 6. 結果への対応
+### 5. 結果の整理と報告
 
 1. 指摘事項を重大度別（Must Fix / Should Fix / Consider）に整理して報告
 2. 修正すべき点があれば確認を取り、必要に応じて修正を実施
 3. 修正後に再度スキルを呼び出して問題が解消されたか確認
 
-## 出力イメージ
-
-```
-┌─────────────────┬─────────────────┐
-│  Claude Code    │   Codex出力     │
-│  (作業中)       │ > codex exec    │
-│                 │ thinking...     │
-│                 │ レビュー結果:   │
-│                 │ - 問題点1       │
-│                 │ __CODEX_DONE__  │
-└─────────────────┴─────────────────┘
-```
-
 ## 注意事項
 
-- tmuxセッション内で実行していること
 - `codex` コマンドがインストール・認証済みであること
 - プロンプトにシングルクォートが含まれる場合は適切にエスケープすること
-- Codexの実行時間はコードの規模によって数十秒かかる場合がある
+- Windows ネイティブ環境では `tee` が使えない場合がある（Git Bash・MSYS2 なら使える）
